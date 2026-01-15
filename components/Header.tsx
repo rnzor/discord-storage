@@ -1,7 +1,8 @@
 import React from 'react';
-import { Menu, Search, Bell, HelpCircle } from 'lucide-react';
+import { Menu, Search } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import { useAppStore } from '../store/appStore';
+import HeaderActions from './header/HeaderActions';
 
 const Header: React.FC = () => {
   const { toggleSidebar } = useStore();
@@ -32,13 +33,7 @@ const Header: React.FC = () => {
       </div>
 
       <div className="flex items-center gap-2 sm:gap-4">
-        <button className="p-2 text-gray-400 dark:text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-full transition-colors relative">
-          <Bell size={20} />
-          <span className="absolute top-2 right-2 w-2 h-2 bg-red-500 rounded-full border-2 border-white dark:border-gray-900"></span>
-        </button>
-        <button className="p-2 text-gray-400 dark:text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-full transition-colors">
-          <HelpCircle size={20} />
-        </button>
+        <HeaderActions />
       </div>
     </header>
   );

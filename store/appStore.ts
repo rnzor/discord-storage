@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import { api } from '../services/api';
 import { FileItem, SortOption } from '../types';
 import { toast } from 'react-hot-toast';
+import { storeFile, getFile, removeFile } from '../services/uploadFileCache';
+import { useActivityStore } from './activityStore';
 
 export interface UploadItem {
   id: string;
@@ -34,6 +36,7 @@ interface AppState {
   fetchStats: () => Promise<void>;
   
   startUpload: (file: File) => Promise<void>;
+  retryUpload: (uploadId: string) => Promise<void>;
   setUploadProgress: (uploadId: string, progress: number) => void;
   finalizeUpload: (uploadId: string, fileId?: string) => void;
   failUpload: (uploadId: string, errorMsg: string) => void;
@@ -41,9 +44,31 @@ interface AppState {
   deleteFile: (fileId: string) => Promise<void>;
 }
 
-// Mock data for demo fallback - DISABLED in production
-// Kept for development only when API is unreachable
-const MOCK_FILES: FileItem[] = []; // Empty by default, demo mode disabled
+function normalizeError(error: unknown): string {
+  if (typeof error === 'string') return error;
+  if (error instanceof Error) {
+    const msg = error.message;
+    if (msg.includes('Network Error') || msg.includes('Failed to fetch')) {
+      return 'Unable to connect to server. Please check your connection.';
+    }
+    if (msg.includes('timeout')) {
+      return 'Request timed out. Please try again.';
+    }
+    if (msg.includes('413') || msg.includes('Payload Too Large')) {
+      return 'File too large. Maximum size is 25MB.';
+    }
+    if (msg.includes('401') || msg.includes('Unauthorized')) {
+      return 'Session expired. Please refresh the page.';
+    }
+    if (msg.includes('403') || msg.includes('Forbidden')) {
+      return 'Permission denied. You may not have access to this resource.';
+    }
+    return msg;
+  }
+  return 'An unexpected error occurred. Please try again.';
+}
+
+const MOCK_FILES: FileItem[] = [];
 
 export const useAppStore = create<AppState>((set, get) => ({
   files: [],
@@ -54,7 +79,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   searchQuery: '',
   sortOption: 'newest',
   skip: 0,
-  limit: 12, // Grid items per page
+  limit: 12,
   hasMore: false,
   stats: null,
 
@@ -72,22 +97,17 @@ export const useAppStore = create<AppState>((set, get) => ({
         set({ stats: { totalFiles: data.totalFiles, totalSize: data.totalSize } });
       }
     } catch (err) {
-      // If stats fail, we just don't show them or rely on client-side calc
       console.warn('Failed to fetch stats, using fallback or empty');
     }
   },
 
   fetchFiles: async (reset = true) => {
     const { sortOption, limit, skip: currentSkip, files } = get();
-    
-    // If resetting, start from 0. Else use current skip.
     const effectiveSkip = reset ? 0 : currentSkip;
     
     set({ filesLoading: true, filesError: null });
 
-    // Map frontend sort option to API param
-    // Frontend uses 'uploaded_at' but API backend uses 'created_at' (same column)
-    let sortParam = '-created_at'; // default newest
+    let sortParam = '-created_at';
     if (sortOption === 'oldest') sortParam = 'created_at';
     if (sortOption === 'largest') sortParam = '-size';
     if (sortOption === 'smallest') sortParam = 'size';
@@ -103,23 +123,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       
       if (data.success) {
         const newFiles = data.files || [];
-        // Fallback logic for hasMore if API doesn't provide it
         const hasMore = data.hasMore ?? (newFiles.length === limit);
         
         set({ 
           files: reset ? newFiles : [...files, ...newFiles],
           skip: effectiveSkip + newFiles.length,
           hasMore,
-          // Update partial stats if full stats endpoint failed earlier
           stats: get().stats || { totalFiles: data.total || 0, totalSize: 0 } 
         });
       } else {
         set({ files: reset ? [] : files, hasMore: false });
       }
     } catch (err: any) {
-      // Check for network error (offline/no backend)
       if (typeof err === 'string' && (err.includes('Network Error') || err.includes('No response'))) {
-        // Show error state, no demo fallback
         console.error('Backend unreachable:', err);
         set({ 
           files: reset ? [] : files, 
@@ -149,13 +165,20 @@ export const useAppStore = create<AppState>((set, get) => ({
       status: 'uploading'
     };
 
+    storeFile(uploadId, file);
     set(state => ({ uploads: [newUpload, ...state.uploads] }));
+
+    const { addActivity } = useActivityStore.getState();
+    addActivity({
+      type: 'upload',
+      title: 'Upload started',
+      description: file.name,
+    });
 
     const formData = new FormData();
     formData.append('file', file);
 
     try {
-      // Attempt real upload
       const { data } = await api.post('/upload', formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
         onUploadProgress: (progressEvent) => {
@@ -166,19 +189,99 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
 
       if (data.success) {
+        removeFile(uploadId);
         get().finalizeUpload(uploadId, data.fileId);
-        // Refresh files to show new one at top (if sorting by newest)
         get().fetchFiles(true);
         toast.success(`Uploaded ${file.name}`);
-        // Refresh stats
         get().fetchStats();
+        
+        addActivity({
+          type: 'success',
+          title: 'Upload complete',
+          description: file.name,
+        });
       }
-    } catch (err: any) {
-      // Show error, no mock fallback
+    } catch (err) {
+      const errorMsg = normalizeError(err);
       console.error('Upload failed:', err);
-      const errorMsg = typeof err === 'string' ? err : 'Upload failed';
       get().failUpload(uploadId, errorMsg);
-      toast.error(`Failed to upload ${file.name}: ${errorMsg}`);
+      toast.error(`Failed to upload ${file.name}`);
+      
+      addActivity({
+        type: 'error',
+        title: 'Upload failed',
+        description: `${file.name}: ${errorMsg}`,
+        action: {
+          label: 'Retry',
+          kind: 'retry_upload',
+          payload: { uploadId },
+        },
+      });
+    }
+  },
+
+  retryUpload: async (uploadId: string) => {
+    const file = getFile(uploadId);
+    if (!file) {
+      toast.error('File no longer available. Please upload again.');
+      return;
+    }
+
+    set(state => ({
+      uploads: state.uploads.map(u => 
+        u.id === uploadId ? { ...u, status: 'uploading', progress: 0, error: undefined } : u
+      )
+    }));
+
+    const { addActivity } = useActivityStore.getState();
+    addActivity({
+      type: 'upload',
+      title: 'Retrying upload',
+      description: file.name,
+    });
+
+    const formData = new FormData();
+    formData.append('file', file);
+
+    try {
+      const { data } = await api.post('/upload', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        onUploadProgress: (progressEvent) => {
+          const total = progressEvent.total || file.size;
+          const progress = Math.round((progressEvent.loaded * 100) / total);
+          get().setUploadProgress(uploadId, progress);
+        }
+      });
+
+      if (data.success) {
+        removeFile(uploadId);
+        get().finalizeUpload(uploadId, data.fileId);
+        get().fetchFiles(true);
+        toast.success(`Uploaded ${file.name}`);
+        get().fetchStats();
+        
+        addActivity({
+          type: 'success',
+          title: 'Upload complete',
+          description: file.name,
+        });
+      }
+    } catch (err) {
+      const errorMsg = normalizeError(err);
+      console.error('Upload retry failed:', err);
+      get().failUpload(uploadId, errorMsg);
+      toast.error(`Failed to upload ${file.name}`);
+      
+      addActivity({
+        type: 'error',
+        title: 'Upload failed',
+        description: `${file.name}: ${errorMsg}`,
+        action: {
+          label: 'Retry',
+          kind: 'retry_upload',
+          payload: { uploadId },
+        },
+      });
     }
   },
 
@@ -204,21 +307,31 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   removeUpload: (uploadId) => {
+    removeFile(uploadId);
     set(state => ({
       uploads: state.uploads.filter(u => u.id !== uploadId)
     }));
   },
 
   deleteFile: async (fileId) => {
+    const file = get().files.find(f => f.id === fileId);
     const prevFiles = get().files;
     set(state => ({ files: state.files.filter(f => f.id !== fileId) }));
+
+    const { addActivity } = useActivityStore.getState();
+    if (file) {
+      addActivity({
+        type: 'info',
+        title: 'File deleted',
+        description: file.name,
+      });
+    }
 
     try {
       await api.post(`/files/${fileId}/delete`);
       toast.success('File deleted');
       get().fetchStats();
     } catch (err: any) {
-      // Restore files on error
       set({ files: prevFiles });
       const errorMsg = typeof err === 'string' ? err : 'Failed to delete file';
       console.error('Delete failed:', err);

@@ -1,5 +1,5 @@
 import React from 'react';
-import { FileIcon, Image, Film, Music, FileText, FileCode, Archive } from 'lucide-react';
+import { FileIcon, Image, Film, Music, FileText, FileCode, Archive, Loader2 } from 'lucide-react';
 import { FileItem } from '../../types';
 import { formatBytes, formatDate } from '../../utils/formatters';
 import FileActions from './FileActions';
@@ -9,6 +9,8 @@ interface FileCardProps {
   onShare: (file: FileItem) => void;
   onDelete: (file: FileItem) => void;
   onDownload: (file: FileItem) => void;
+  onClick?: (file: FileItem) => void;
+  isDeleting?: boolean;
 }
 
 const getFileIcon = (mimeType: string) => {
@@ -21,9 +23,17 @@ const getFileIcon = (mimeType: string) => {
   return <FileIcon className="text-gray-400 dark:text-gray-500" size={24} />;
 };
 
-const FileCard: React.FC<FileCardProps> = ({ file, onShare, onDelete, onDownload }) => {
+const FileCard: React.FC<FileCardProps> = ({ file, onShare, onDelete, onDownload, onClick, isDeleting }) => {
+  const handleClick = () => {
+    if (onClick && !isDeleting) {
+      onClick(file);
+    }
+  };
+
   return (
-    <div className="group bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 hover:border-brand-300 dark:hover:border-brand-500 shadow-sm hover:shadow-md transition-all duration-200 flex flex-col relative overflow-hidden cursor-pointer">
+    <div 
+      onClick={handleClick}
+      className={`group bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 hover:border-brand-300 dark:hover:border-brand-500 shadow-sm hover:shadow-md transition-all duration-200 flex flex-col relative overflow-hidden cursor-pointer ${isDeleting ? 'opacity-50 pointer-events-none' : ''}`}>
       
       {/* File Status Stripe */}
       {file.status === 'processing' && (
@@ -38,7 +48,6 @@ const FileCard: React.FC<FileCardProps> = ({ file, onShare, onDelete, onDownload
             {getFileIcon(file.mimeType)}
           </div>
           
-          {/* Mobile Actions (always visible) or Desktop (hover) */}
           <div className="opacity-100 lg:opacity-0 lg:group-hover:opacity-100 transition-all duration-200 absolute top-3 right-3 bg-white/90 dark:bg-gray-800/90 backdrop-blur-sm shadow-sm rounded-lg border border-gray-100 dark:border-gray-700 lg:bg-transparent lg:shadow-none lg:border-none">
             <FileActions 
               onShare={(e) => { e.stopPropagation(); onShare(file); }}
@@ -65,6 +74,13 @@ const FileCard: React.FC<FileCardProps> = ({ file, onShare, onDelete, onDownload
           <span className="text-xs font-medium text-red-500 px-2 py-1 bg-red-50 dark:bg-red-900/30 rounded-md border border-red-100 dark:border-red-900">
             Upload Failed
           </span>
+        </div>
+      )}
+
+      {/* Deleting overlay */}
+      {isDeleting && (
+        <div className="absolute inset-0 bg-white/80 dark:bg-gray-900/80 flex items-center justify-center">
+          <Loader2 size={24} className="text-brand-500 animate-spin" />
         </div>
       )}
     </div>
