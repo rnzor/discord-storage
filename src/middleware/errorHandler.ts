@@ -44,13 +44,15 @@ export const errorHandler = (
 
   console.error(`[Error:${requestId}] ${errorCode}: ${message}`);
 
-  (res as any).status(statusCode).json({
-    success: false,
-    error: {
-      code: errorCode,
-      message,
-      details,
-      requestId
-    },
-  });
+  if (!res.headersSent) {
+    (res as any).status(statusCode).json({
+      success: false,
+      error: {
+        code: errorCode,
+        message,
+        details,
+        requestId
+      },
+    });
+  }
 };
