@@ -1,7 +1,3 @@
-<div align="center">
-<img width="1200" height="475" alt="Discord Storage Banner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
-
 # Discord Storage
 
 Store and share files using Discord as a backend storage system. Files are split into chunks and uploaded to Discord messages, then reconstructed on download.
@@ -14,6 +10,7 @@ Store and share files using Discord as a backend storage system. Files are split
 - **Dashboard**: Manage your files with a modern web UI
 - **Resumable Uploads**: Retry failed uploads from where they left off
 - **Request Tracing**: Unique ID per request for debugging
+- **WebDAV Support**: Access files via WebDAV clients (Synology, etc.)
 
 ## Prerequisites
 
@@ -40,9 +37,71 @@ Store and share files using Discord as a backend storage system. Files are split
    ```
 
 4. **Run the app:**
+    ```bash
+    npm run dev
+    ```
+
+---
+
+## WebDAV Support
+
+Access your Discord Storage files via WebDAV clients like Synology NAS, Cyberduck, Windows WebDAV, or macOS Finder.
+
+### Configuration
+
+Add these environment variables to `.env`:
+
+| Variable | Required | Description | Default |
+|----------|----------|-------------|---------|
+| `WEBDAV_ENABLED` | Yes | Enable WebDAV server | `false` |
+| `WEBDAV_USER` | Yes | WebDAV username | - |
+| `WEBDAV_PASS` | Yes | WebDAV password | - |
+| `WEBDAV_BASE_PATH` | No | WebDAV URL path | `/dav` |
+
+### Synology NAS Setup
+
+1. **Configure environment variables:**
+   ```bash
+   WEBDAV_ENABLED=true
+   WEBDAV_USER=yourusername
+   WEBDAV_PASS=yourpassword
+   ```
+
+2. **Restart the application:**
    ```bash
    npm run dev
    ```
+
+3. **Connect Synology NAS:**
+   - Open Synology DSM → Control Panel → File Services
+   - Enable WebDAV service
+   - Map your Discord Storage as a WebDAV server:
+     - **Server:** `http://your-server-ip:3000/dav`
+     - **Port:** 3000
+     - **Username:** your `WEBDAV_USER` value
+     - **Password:** your `WEBDAV_PASS` value
+
+4. **Access files:**
+   - Files appear in File Station
+   - Uploads are automatically chunked and stored in Discord
+   - Downloads reconstruct files from Discord chunks
+
+### Supported Operations
+
+| Operation | Support |
+|-----------|----------|
+| Upload | ✅ Yes |
+| Download | ✅ Yes |
+| Delete | ✅ Yes |
+| Rename | ❌ No |
+| Move | ❌ No |
+| Create folders | ❌ No |
+
+**Notes:**
+- Files are stored with UUIDs internally but displayed with original names
+- Spaces in filenames are supported
+- Root directory uploads work (files can be uploaded directly to `/dav/`)
+- Max file size: 2GB (configurable via `MAX_UPLOAD_SIZE_BYTES`)
 
 ---
 
@@ -195,6 +254,7 @@ Logs include request IDs for correlation:
 - **Frontend:** React + Vite + Zustand + TailwindCSS
 - **Backend:** Express + TypeScript + PostgreSQL
 - **Storage:** Discord Messages (8MB attachment limit → 5MB chunks)
+- **WebDAV:** Basic Auth + XML Protocol (RFC 4918)
 
 ## License
 
