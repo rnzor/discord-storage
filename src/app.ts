@@ -63,21 +63,6 @@ function isOriginAllowed(origin: string | undefined): boolean {
   return allowlist.includes(origin);
 }
 
-// CORS preflight handler for strict origin checking
-app.options('*', (req: Request, res: Response, next: NextFunction) => {
-  const origin = req.headers.origin;
-  if (!isOriginAllowed(origin as string)) {
-    return res.status(403).json({
-      success: false,
-      error: {
-        code: 'CORS_NOT_ALLOWED',
-        message: 'Origin not allowed by CORS policy',
-      },
-    });
-  }
-  next();
-});
-
 // Security Middleware
 app.use(helmet() as any);
 app.use(cors({
