@@ -2,6 +2,7 @@ import { Client, GatewayIntentBits, TextChannel, AttachmentBuilder } from 'disco
 import axios from 'axios';
 import crypto from 'crypto';
 import { config } from '../config/env';
+import { DiscordUploadQueue } from './DiscordQueue';
 
 interface UploadResult {
   messageId: string;
@@ -14,13 +15,14 @@ export class DiscordStorageService {
   private client: Client;
   private storageChannel: TextChannel | null = null;
   private _isReady: boolean = false;
-  private uploadQueue: Promise<void> = Promise.resolve();
   private initPromise: Promise<void> | null = null;
+  private uploadQueue: DiscordUploadQueue;
 
   constructor() {
     this.client = new Client({
       intents: [GatewayIntentBits.Guilds, GatewayIntentBits.MessageContent],
     });
+    this.uploadQueue = new DiscordUploadQueue(250, 100);
   }
 
   public async init(): Promise<void> {
@@ -93,60 +95,84 @@ export class DiscordStorageService {
     return this._isReady && !!this.storageChannel;
   }
 
-  public async uploadChunk(
-    fileId: string, 
-    chunkIndex: number, 
-    buffer: Buffer, 
+  private async _sendToDiscord(
+    fileId: string,
+    chunkIndex: number,
+    buffer: Buffer,
     originalFileName: string
   ): Promise<UploadResult> {
-    if (!this.isReady() || !this.storageChannel) {
+    if (!this.storageChannel) {
+      throw new Error('Storage channel not available');
+    }
+
+    const attachmentName = `${fileId}_part_${chunkIndex}.bin`;
+    const attachment = new AttachmentBuilder(buffer, { name: attachmentName });
+    const checksum = crypto.createHash('md5').update(buffer).digest('hex');
+
+    const metadata = {
+      fileId,
+      chunkIndex,
+      originalName: originalFileName,
+      checksum,
+      timestamp: Date.now()
+    };
+
+    const message = await this.storageChannel.send({
+      content: `\`\`\`json\n${JSON.stringify(metadata)}\n\`\`\``,
+      files: [attachment]
+    });
+
+    const attachmentUrl = message.attachments.first()?.url;
+    if (!attachmentUrl) {
+      await message.delete().catch(() => {});
+      throw new Error('Failed to get attachment URL from Discord message');
+    }
+
+    return {
+      messageId: message.id,
+      attachmentUrl,
+      checksum,
+      size: buffer.length
+    };
+  }
+
+  private async _uploadChunkWithRetry(
+    fileId: string,
+    chunkIndex: number,
+    buffer: Buffer,
+    originalFileName: string,
+    maxRetries: number = 3
+  ): Promise<UploadResult> {
+    const delays = [1000, 3000, 10000];
+
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+      try {
+        return await this._sendToDiscord(fileId, chunkIndex, buffer, originalFileName);
+      } catch (err) {
+        const isLastAttempt = attempt === maxRetries - 1;
+        if (isLastAttempt) {
+          throw err;
+        }
+        console.warn(`[DiscordStorage] Chunk ${chunkIndex} upload attempt ${attempt + 1} failed, retrying in ${delays[attempt]}ms...`);
+        await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+      }
+    }
+    throw new Error('Max retries exceeded');
+  }
+
+  public async uploadChunk(
+    fileId: string,
+    chunkIndex: number,
+    buffer: Buffer,
+    originalFileName: string
+  ): Promise<UploadResult> {
+    if (!this.isReady()) {
       throw new Error('Discord Storage Service unavailable');
     }
 
-    // Rate limiting queue: Chain this request to the previous one
-    const task = async () => {
-      // 200ms delay to be friendly to Discord API
-      await new Promise(resolve => setTimeout(resolve, 200));
-
-      const attachmentName = `${fileId}_part_${chunkIndex}.bin`;
-      const attachment = new AttachmentBuilder(buffer, { name: attachmentName });
-      const checksum = crypto.createHash('md5').update(buffer).digest('hex');
-
-      const metadata = {
-        fileId,
-        chunkIndex,
-        originalName: originalFileName,
-        checksum,
-        timestamp: Date.now()
-      };
-
-      const message = await this.storageChannel!.send({
-        content: `\`\`\`json\n${JSON.stringify(metadata)}\n\`\`\``,
-        files: [attachment]
-      });
-
-      const attachmentUrl = message.attachments.first()?.url;
-      if (!attachmentUrl) {
-        // Try to cleanup message if upload "failed" logic-wise
-        await message.delete().catch(() => {});
-        throw new Error('Failed to get attachment URL from Discord message');
-      }
-
-      return {
-        messageId: message.id,
-        attachmentUrl,
-        checksum,
-        size: buffer.length
-      };
-    };
-
-    // Append to queue
-    const result = this.uploadQueue.then(task);
-    
-    // Ensure queue continues even if this task fails
-    this.uploadQueue = result.then(() => {}, () => {});
-
-    return result;
+    return this.uploadQueue.enqueue(() =>
+      this._uploadChunkWithRetry(fileId, chunkIndex, buffer, originalFileName)
+    );
   }
 
   public async downloadChunk(messageId: string): Promise<Buffer> {
@@ -172,7 +198,6 @@ export class DiscordStorageService {
     try {
       await this.storageChannel.messages.delete(messageId);
     } catch (error: any) {
-      // Ignore if message already deleted
       if (error.code === 10008) return;
       console.warn(`Failed to delete chunk message ${messageId}:`, error.message);
     }

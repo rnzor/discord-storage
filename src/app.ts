@@ -23,10 +23,10 @@ app.use(cors({
 app.use(compression() as any);
 app.use(morgan('dev') as any);
 
-// Body Parsing - Increase limits for file uploads
+// Body Parsing - Increase limits for large file uploads
 // Fix: Cast to any to avoid overload mismatch between NextHandleFunction and PathParams
-app.use(express.json({ limit: '50mb' }) as any);
-app.use(express.urlencoded({ extended: true, limit: '50mb' }) as any);
+app.use(express.json({ limit: '500mb' }) as any);
+app.use(express.urlencoded({ extended: true, limit: '500mb' }) as any);
 
 // Global Rate Limiting
 app.use(rateLimiter);

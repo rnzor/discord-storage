@@ -5,11 +5,12 @@ import fs from 'fs';
 import { v4 as uuidv4 } from 'uuid';
 import { query } from '../db';
 import { discordStorage } from '../discord/DiscordStorage';
-import { chunkBuffer, sha256 } from '../utils/chunking';
+import { CHUNK_SIZE, sha256 } from '../utils/chunking';
 import { AppError } from '../utils/AppError';
 import { pool } from '../db';
 import { config } from '../config/env';
-import { readFileChunks } from '../utils/fileChunkStream';
+import { enumerateChunks } from '../utils/fileChunkStream';
+import { computeFileSignature } from '../utils/signature';
 
 const router = Router();
 
@@ -30,7 +31,7 @@ const storage = multer.diskStorage({
 
 const upload = multer({
   storage,
-  limits: { fileSize: 100 * 1024 * 1024 },
+  limits: { fileSize: 500 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (!file || file.size === 0) {
       cb(new Error('No file uploaded or file is empty'));
@@ -62,31 +63,6 @@ async function cleanupTempFile(filePath: string, delayMs: number = 0): Promise<v
   }
 }
 
-async function uploadChunkWithRetry(
-  fileId: string,
-  chunkIndex: number,
-  buffer: Buffer,
-  originalFileName: string,
-  maxRetries: number = 3
-): Promise<{ messageId: string; attachmentUrl: string; checksum: string }> {
-  const delays = [1000, 3000, 10000];
-
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    try {
-      const result = await discordStorage.uploadChunk(fileId, chunkIndex, buffer, originalFileName);
-      return result;
-    } catch (err) {
-      const isLastAttempt = attempt === maxRetries - 1;
-      if (isLastAttempt) {
-        throw err;
-      }
-      console.warn(`[Upload] Chunk ${chunkIndex} upload attempt ${attempt + 1} failed, retrying in ${delays[attempt]}ms...`);
-      await new Promise(resolve => setTimeout(resolve, delays[attempt]));
-    }
-  }
-  throw new Error('Max retries exceeded');
-}
-
 router.post('/', upload.single('file') as any, (async (req: Request, res: Response, next: NextFunction) => {
   const reqAny = req as any;
   const file = reqAny.file;
@@ -98,9 +74,6 @@ router.post('/', upload.single('file') as any, (async (req: Request, res: Respon
   const tempFilePath = file.path;
   const originalName = file.originalname;
   const totalSize = file.size;
-
-  const fileId = uuidv4();
-  let fileStatus = 'uploading';
 
   console.log(`[Upload] Starting upload: ${originalName} (${totalSize} bytes) - temp: ${path.basename(tempFilePath)}`);
 
@@ -117,44 +90,39 @@ router.post('/', upload.single('file') as any, (async (req: Request, res: Respon
       throw new AppError('Storage service unavailable. Discord bot not connected.', 503);
     }
 
-    await query(
-      'INSERT INTO files (id, name, size, mime_type, status) VALUES ($1, $2, $3, $4, $5)',
-      [fileId, originalName, totalSize, file.mimetype, 'uploading']
+    const signature = await computeFileSignature(tempFilePath, originalName, totalSize);
+    console.log(`[Upload] Signature: ${signature}`);
+
+    const existingFileRes = await query(
+      'SELECT id, status, last_chunk_idx FROM files WHERE signature = $1 LIMIT 1',
+      [signature]
     );
 
-    const chunks = chunkBuffer(fs.readFileSync(tempFilePath));
-    console.log(`[Upload] Split into ${chunks.length} chunks`);
+    if (existingFileRes.rows.length > 0) {
+      const existingFile = existingFileRes.rows[0];
 
-    let chunksUploaded = 0;
-    for (let i = 0; i < chunks.length; i++) {
-      const chunkBuf = chunks[i];
-      const chunkChecksum = sha256(chunkBuf);
+      if (existingFile.status === 'complete') {
+        console.log(`[Upload] File already uploaded (complete): ${originalName}`);
+        await cleanupTempFile(tempFilePath, 5000);
+        return (res as any).status(201).json({
+          success: true,
+          fileId: existingFile.id,
+          fileName: originalName,
+          size: totalSize,
+          uploadedAt: new Date().toISOString(),
+          resumed: false,
+        });
+      }
 
-      const result = await uploadChunkWithRetry(fileId, i, chunkBuf, originalName);
-
-      await query(
-        'INSERT INTO chunks (id, file_id, idx, size, checksum, discord_message_id) VALUES ($1, $2, $3, $4, $5, $6)',
-        [uuidv4(), fileId, i, chunkBuf.length, chunkChecksum, result.messageId]
-      );
-
-      chunksUploaded++;
-      console.log(`[Upload] Chunk ${i + 1}/${chunks.length} uploaded`);
+      console.log(`[Upload] Resuming upload: ${originalName} from chunk ${existingFile.last_chunk_idx + 1}`);
+      await resumeUpload(existingFile.id, existingFile.last_chunk_idx, tempFilePath, originalName, totalSize);
+      return;
     }
 
-    await query('UPDATE files SET status = $1 WHERE id = $2', ['complete', fileId]);
-    console.log(`[Upload] Complete: ${originalName}`);
-
-    (res as any).status(201).json({
-      success: true,
-      fileId,
-      fileName: originalName,
-      size: totalSize,
-      uploadedAt: new Date().toISOString(),
-    });
+    await startNewUpload(tempFilePath, originalName, totalSize, file.mimetype, signature);
 
   } catch (err: any) {
     console.error('[Upload] Process failed:', err);
-    fileStatus = 'failed';
 
     if (err instanceof AppError) {
       next(err);
@@ -162,16 +130,94 @@ router.post('/', upload.single('file') as any, (async (req: Request, res: Respon
       next(new AppError('Upload failed: ' + (err.message || 'Unknown error'), 500));
     }
   } finally {
-    if (fileId) {
+    await cleanupTempFile(tempFilePath, 5000);
+    console.log(`[Upload] Cleanup scheduled for temp file`);
+  }
+
+  async function startNewUpload(tempPath: string, name: string, size: number, mimeType: string, sig: string): Promise<void> {
+    const fileId = uuidv4();
+
+    await query(
+      'INSERT INTO files (id, signature, name, size, mime_type, status, last_chunk_idx) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+      [fileId, sig, name, size, mimeType, 'uploading', -1]
+    );
+
+    let chunkIndex = 0;
+    let chunksUploaded = 0;
+
+    for await (const [idx, chunkBuf] of enumerateChunks(tempPath, CHUNK_SIZE)) {
+      const chunkChecksum = sha256(chunkBuf);
+
+      const result = await discordStorage.uploadChunk(fileId, idx, chunkBuf, name);
+
+      await query(
+        'INSERT INTO chunks (id, file_id, idx, size, checksum, discord_message_id) VALUES ($1, $2, $3, $4, $5, $6)',
+        [uuidv4(), fileId, idx, chunkBuf.length, chunkChecksum, result.messageId]
+      );
+
+      await query('UPDATE files SET last_chunk_idx = $1 WHERE id = $2', [idx, fileId]);
+
+      chunksUploaded++;
+      chunkIndex++;
+      console.log(`[Upload] Chunk ${idx + 1} uploaded`);
+    }
+
+    await query('UPDATE files SET status = $1 WHERE id = $2', ['complete', fileId]);
+    console.log(`[Upload] Complete: ${name} (${chunksUploaded} chunks)`);
+
+    (res as any).status(201).json({
+      success: true,
+      fileId,
+      fileName: name,
+      size,
+      chunks: chunksUploaded,
+      uploadedAt: new Date().toISOString(),
+      resumed: false,
+    });
+  }
+
+  async function resumeUpload(fileId: string, lastChunkIdx: number, tempPath: string, name: string, size: number): Promise<void> {
+    const startIndex = lastChunkIdx + 1;
+    let chunksUploaded = 0;
+    let maxIdx = lastChunkIdx;
+
+    for await (const [idx, chunkBuf] of enumerateChunks(tempPath, CHUNK_SIZE, startIndex)) {
+      const chunkChecksum = sha256(chunkBuf);
+
       try {
-        await query('UPDATE files SET status = $1 WHERE id = $2', [fileStatus, fileId]);
-      } catch (dbErr) {
-        console.error('Failed to update file status:', dbErr);
+        const result = await discordStorage.uploadChunk(fileId, idx, chunkBuf, name);
+
+        await query(
+          'INSERT INTO chunks (id, file_id, idx, size, checksum, discord_message_id) VALUES ($1, $2, $3, $4, $5, $6)',
+          [uuidv4(), fileId, idx, chunkBuf.length, chunkChecksum, result.messageId]
+        );
+
+        await query('UPDATE files SET last_chunk_idx = $1 WHERE id = $2', [idx, fileId]);
+        maxIdx = idx;
+        chunksUploaded++;
+        console.log(`[Upload] Chunk ${idx + 1} uploaded (resume)`);
+      } catch (err: any) {
+        if (err.code === '23505') {
+          console.log(`[Upload] Chunk ${idx} already exists, skipping`);
+          continue;
+        }
+        throw err;
       }
     }
 
-    await cleanupTempFile(tempFilePath, 5000);
-    console.log(`[Upload] Cleanup scheduled for temp file`);
+    await query('UPDATE files SET status = $1 WHERE id = $2', ['complete', fileId]);
+    console.log(`[Upload] Resume complete: ${name} (${chunksUploaded} new chunks)`);
+
+    (res as any).status(201).json({
+      success: true,
+      fileId,
+      fileName: name,
+      size,
+      chunks: chunksUploaded,
+      uploadedAt: new Date().toISOString(),
+      resumed: true,
+      fromChunk: startIndex,
+    });
   }
 }) as any);
 

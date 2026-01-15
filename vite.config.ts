@@ -8,6 +8,7 @@ export default defineConfig(({ mode }) => {
       server: {
         port: 5173,
         host: '0.0.0.0',
+        allowedHosts: ['disloyal-garnet.outray.app'],
         proxy: {
           '/api': {
             target: 'http://localhost:3000',
