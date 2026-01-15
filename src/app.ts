@@ -5,12 +5,14 @@ import morgan from 'morgan';
 import compression from 'compression';
 import { config } from './config/env';
 import routes from './routes';
+import webdavRoutes from './routes/webdav';
 import { errorHandler } from './middleware/errorHandler';
 import { rateLimiter } from './middleware/rateLimiter';
 import { requestId } from './middleware/requestId';
 import { AppError } from './utils/AppError';
 
 const app = express();
+const DAV_PATH = config.webdavAuth.basePath;
 
 // Request ID middleware first
 app.use(requestId);
@@ -104,6 +106,11 @@ app.use(rateLimiter);
 
 // API Routes
 app.use('/api/v1', routes);
+
+// WebDAV Routes (if enabled)
+if (config.webdavAuth.enabled) {
+  app.use(DAV_PATH, webdavRoutes);
+}
 
 // 404 Handler
 app.all('*', (req: Request, res: Response, next: NextFunction) => {
