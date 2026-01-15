@@ -1,0 +1,5 @@
+{
+  "name": "Discord Storage",
+  "description": "A minimalist, fast, and production-ready file storage frontend.",
+  "requestFramePermissions": []
+}
