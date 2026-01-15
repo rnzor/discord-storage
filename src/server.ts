@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import app from './app';
 import { config } from './config/env';
 import { discordStorage } from './discord/DiscordStorage';
@@ -12,6 +14,15 @@ import { discordStorage } from './discord/DiscordStorage';
 const port = config.port || 3000;
 
 async function startServer() {
+  // Ensure temp upload directory exists
+  const tempDir = config.tempUploadDir;
+  try {
+    fs.mkdirSync(tempDir, { recursive: true });
+    console.log(`✅ Temp upload directory ready: ${tempDir}`);
+  } catch (err) {
+    console.error(`❌ Failed to create temp directory ${tempDir}:`, err);
+  }
+
   // Initialize Discord Service and wait for ready
   console.log('Starting Discord Storage Service...');
   try {

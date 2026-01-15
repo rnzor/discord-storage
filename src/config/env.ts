@@ -1,5 +1,6 @@
 import dotenv from 'dotenv';
 import Joi from 'joi';
+import path from 'path';
 
 dotenv.config();
 
@@ -10,6 +11,7 @@ const envSchema = Joi.object({
   DATABASE_URL: Joi.string().required().description('PostgreSQL Connection String'),
   DISCORD_TOKEN: Joi.string().optional().allow('').description('Discord Bot Token'),
   DISCORD_STORAGE_CHANNEL_ID: Joi.string().optional().allow('').description('Channel ID for file chunks'),
+  TEMP_UPLOAD_DIR: Joi.string().default('./tmp/uploads').description('Temporary directory for file uploads'),
 }).unknown();
 
 const { error, value } = envSchema.validate(process.env);
@@ -23,6 +25,7 @@ export const config = {
   port: value.PORT,
   frontendUrl: value.FRONTEND_URL,
   databaseUrl: value.DATABASE_URL,
+  tempUploadDir: path.resolve(value.TEMP_UPLOAD_DIR),
   discord: {
     token: value.DISCORD_TOKEN,
     storageChannelId: value.DISCORD_STORAGE_CHANNEL_ID,
