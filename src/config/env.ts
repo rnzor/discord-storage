@@ -1,8 +1,13 @@
 import dotenv from 'dotenv';
 import Joi from 'joi';
 import path from 'path';
+import fs from 'fs';
 
 dotenv.config();
+
+if (fs.existsSync(path.resolve(process.cwd(), '.env.local'))) {
+  dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
+}
 
 const envSchema = Joi.object({
   NODE_ENV: Joi.string().valid('development', 'production', 'test').default('development'),
@@ -15,6 +20,10 @@ const envSchema = Joi.object({
   DISCORD_TOKEN: Joi.string().optional().allow('').description('Discord Bot Token'),
   DISCORD_STORAGE_CHANNEL_ID: Joi.string().optional().allow('').description('Channel ID for file chunks'),
   TEMP_UPLOAD_DIR: Joi.string().default('./tmp/uploads').description('Temporary directory for file uploads'),
+  WEBDAV_ENABLED: Joi.boolean().default(false).description('Enable WebDAV server'),
+  WEBDAV_USER: Joi.string().optional().allow('').description('WebDAV username'),
+  WEBDAV_PASS: Joi.string().optional().allow('').description('WebDAV password'),
+  WEBDAV_BASE_PATH: Joi.string().default('/dav').description('WebDAV base path'),
 }).unknown();
 
 const { error, value } = envSchema.validate(process.env);
@@ -43,6 +52,12 @@ interface Config {
     token: string;
     storageChannelId: string;
   };
+  webdavAuth: {
+    enabled: boolean;
+    user: string;
+    pass: string;
+    basePath: string;
+  };
 }
 
 export const config: Config = {
@@ -56,5 +71,11 @@ export const config: Config = {
   discord: {
     token: value.DISCORD_TOKEN,
     storageChannelId: value.DISCORD_STORAGE_CHANNEL_ID,
+  },
+  webdavAuth: {
+    enabled: value.WEBDAV_ENABLED === true,
+    user: value.WEBDAV_USER || '',
+    pass: value.WEBDAV_PASS || '',
+    basePath: value.WEBDAV_BASE_PATH || '/dav',
   },
 };
