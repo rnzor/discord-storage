@@ -41,36 +41,9 @@ interface AppState {
   deleteFile: (fileId: string) => Promise<void>;
 }
 
-// Mock data for demo fallback
-const MOCK_FILES: FileItem[] = [
-  {
-    id: 'demo-1',
-    name: 'Project_Specs_v2.pdf',
-    size: 2450000,
-    mimeType: 'application/pdf',
-    uploadedAt: new Date(Date.now() - 1000 * 60 * 60 * 2).toISOString(),
-    chunks: 1,
-    status: 'completed'
-  },
-  {
-    id: 'demo-2',
-    name: 'Design_System_Assets.zip',
-    size: 15400000,
-    mimeType: 'application/zip',
-    uploadedAt: new Date(Date.now() - 1000 * 60 * 60 * 24).toISOString(),
-    chunks: 1,
-    status: 'completed'
-  },
-  {
-    id: 'demo-3',
-    name: 'Intro_Animation_Draft.mp4',
-    size: 54000000,
-    mimeType: 'video/mp4',
-    uploadedAt: new Date(Date.now() - 1000 * 60 * 60 * 48).toISOString(),
-    chunks: 1,
-    status: 'completed'
-  }
-];
+// Mock data for demo fallback - DISABLED in production
+// Kept for development only when API is unreachable
+const MOCK_FILES: FileItem[] = []; // Empty by default, demo mode disabled
 
 export const useAppStore = create<AppState>((set, get) => ({
   files: [],
@@ -112,9 +85,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     
     set({ filesLoading: true, filesError: null });
 
-    // Map sort option to API param
-    let sortParam = '-uploaded_at'; // default newest
-    if (sortOption === 'oldest') sortParam = 'uploaded_at';
+    // Map frontend sort option to API param
+    // Frontend uses 'uploaded_at' but API backend uses 'created_at' (same column)
+    let sortParam = '-created_at'; // default newest
+    if (sortOption === 'oldest') sortParam = 'created_at';
     if (sortOption === 'largest') sortParam = '-size';
     if (sortOption === 'smallest') sortParam = 'size';
 
@@ -145,15 +119,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err: any) {
       // Check for network error (offline/no backend)
       if (typeof err === 'string' && (err.includes('Network Error') || err.includes('No response'))) {
-        if (reset) {
-          console.warn('Backend unreachable. Loading demo data.');
-          set({ files: MOCK_FILES, hasMore: false });
-          toast('Demo Mode: Backend offline', { 
-            icon: '⚠️',
-            id: 'demo-mode-toast',
-            style: { background: '#FFF3CD', color: '#856404', fontSize: '13px' }
-          });
-        }
+        // Show error state, no demo fallback
+        console.error('Backend unreachable:', err);
+        set({ 
+          files: reset ? [] : files, 
+          filesError: 'Cannot connect to server. Please check your connection.',
+          hasMore: false 
+        });
       } else {
         console.error('Fetch failed:', err);
         set({ filesError: typeof err === 'string' ? err : 'Failed to load files' });
@@ -196,40 +168,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (data.success) {
         get().finalizeUpload(uploadId, data.fileId);
         // Refresh files to show new one at top (if sorting by newest)
-        // Ideally we prepend locally, but fetching ensures consistency
         get().fetchFiles(true);
         toast.success(`Uploaded ${file.name}`);
         // Refresh stats
         get().fetchStats();
       }
     } catch (err: any) {
-       // Mock fallback
-       if (typeof err === 'string' && (err.includes('Network Error') || err.includes('No response'))) {
-         let progress = 0;
-         const interval = setInterval(() => {
-             progress += 10;
-             get().setUploadProgress(uploadId, progress);
-             if (progress >= 100) {
-                 clearInterval(interval);
-                 const mockFileId = 'mock-' + Date.now();
-                 get().finalizeUpload(uploadId, mockFileId);
-                 const mockFile: FileItem = {
-                     id: mockFileId,
-                     name: file.name,
-                     size: file.size,
-                     mimeType: file.type,
-                     uploadedAt: new Date().toISOString(),
-                     chunks: 1,
-                     status: 'completed'
-                 };
-                 set(state => ({ files: [mockFile, ...state.files] }));
-                 toast.success(`(Demo) Uploaded ${file.name}`);
-             }
-         }, 200);
-         return;
-       }
-       get().failUpload(uploadId, typeof err === 'string' ? err : 'Upload failed');
-       toast.error(`Failed to upload ${file.name}`);
+      // Show error, no mock fallback
+      console.error('Upload failed:', err);
+      const errorMsg = typeof err === 'string' ? err : 'Upload failed';
+      get().failUpload(uploadId, errorMsg);
+      toast.error(`Failed to upload ${file.name}: ${errorMsg}`);
     }
   },
 
@@ -269,12 +218,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       toast.success('File deleted');
       get().fetchStats();
     } catch (err: any) {
-      if (typeof err === 'string' && (err.includes('Network Error') || err.includes('No response'))) {
-        toast.success('(Demo) File deleted');
-        return;
-      }
+      // Restore files on error
       set({ files: prevFiles });
-      toast.error('Failed to delete file');
+      const errorMsg = typeof err === 'string' ? err : 'Failed to delete file';
+      console.error('Delete failed:', err);
+      toast.error(`Failed to delete file: ${errorMsg}`);
     }
   }
 }));

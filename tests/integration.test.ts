@@ -119,6 +119,35 @@ describe('Discord Storage API Integration Tests', () => {
       expect(discordStorage.uploadChunk).toHaveBeenCalledTimes(1); // 1 chunk for small file
     });
 
+    it('should return 400 if no file is uploaded', async () => {
+      const res = await request(app)
+        .post('/api/v1/upload')
+        .send({});
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('NO_FILE');
+    });
+
+    it('should return 413 if file exceeds max upload size', async () => {
+      // Temporarily override the maxUploadSizeBytes config
+      const originalMaxSize = (await import('../src/config/env')).config.maxUploadSizeBytes;
+      (await import('../src/config/env')).config.maxUploadSizeBytes = 10 * 1024; // 10KB limit for testing
+
+      const largeContent = Buffer.alloc(15 * 1024, 'X'); // 15KB - larger than 10KB limit
+
+      const res = await request(app)
+        .post('/api/v1/upload')
+        .attach('file', largeContent, 'large-file.bin');
+
+      // Restore original config
+      (await import('../src/config/env')).config.maxUploadSizeBytes = originalMaxSize;
+
+      expect(res.status).toBe(413);
+      expect(res.body.error.code).toBe('FILE_TOO_LARGE');
+      expect(res.body.error.message).toContain('exceeds maximum allowed size');
+      expect(res.body.error.requestId).toBeDefined();
+    });
+
     it('should return 503 if Discord service is not ready', async () => {
       (discordStorage.isReady as jest.Mock).mockReturnValue(false);
 

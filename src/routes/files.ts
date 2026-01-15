@@ -1,40 +1,58 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { v4 as uuidv4 } from 'uuid';
 import Joi from 'joi';
-import crypto from 'crypto';
 import { query, tx } from '../db';
 import { discordStorage } from '../discord/DiscordStorage';
 import { AppError } from '../utils/AppError';
 import { config } from '../config/env';
+import { validate, schemas } from '../middleware/validate';
 
 const router = Router();
 
+const paginationQuery = validate({
+  query: schemas.pagination,
+});
+
+const fileIdParam = validate({
+  params: Joi.object({ id: schemas.uuid }),
+});
+
+const deleteParam = validate({
+  params: Joi.object({ id: schemas.uuid }),
+});
+
+const shareParam = validate({
+  params: Joi.object({ id: schemas.uuid }),
+});
+
+const shareBody = validate({
+  body: schemas.share,
+});
+
 // GET / - List files
-router.get('/', (async (req: Request, res: Response, next: NextFunction) => {
+router.get('/', paginationQuery, (async (req: Request, res: Response, next: NextFunction) => {
   try {
     const reqAny = req as any;
-    const { skip = '0', limit = '50', sort = '-created_at' } = reqAny.query;
-    
-    const offset = parseInt(skip as string, 10) || 0;
-    const limitNum = parseInt(limit as string, 10) || 50;
+    const { skip, limit, sort } = reqAny.query;
+    const requestId = reqAny.id || 'unknown';
 
-    // Sort validation
+    const offset = parseInt(skip as string, 10) || 0;
+    const limitNum = Math.min(parseInt(limit as string, 10) || 50, 200);
+
     let orderBy = 'created_at DESC';
     switch (sort) {
       case 'created_at': orderBy = 'created_at ASC'; break;
       case '-created_at': orderBy = 'created_at DESC'; break;
+      case 'uploaded_at': orderBy = 'created_at ASC'; break;
+      case '-uploaded_at': orderBy = 'created_at DESC'; break;
       case 'size': orderBy = 'size ASC'; break;
       case '-size': orderBy = 'size DESC'; break;
-      default: orderBy = 'created_at DESC'; break;
     }
 
-    // Get total count (exclude deleted)
     const countRes = await query("SELECT COUNT(*) FROM files WHERE status != 'deleted'");
     const total = parseInt(countRes.rows[0].count, 10);
 
-    // Get files (exclude deleted)
     const filesRes = await query(`
-      SELECT 
+      SELECT
         f.id, f.name, f.size, f.mime_type, f.created_at, f.status,
         (SELECT COUNT(*) FROM chunks c WHERE c.file_id = f.id)::int as chunk_count
       FROM files f
@@ -65,20 +83,19 @@ router.get('/', (async (req: Request, res: Response, next: NextFunction) => {
 }) as any);
 
 // GET /:id - File Detail
-router.get('/:id', (async (req: Request, res: Response, next: NextFunction) => {
+router.get('/:id', fileIdParam, (async (req: Request, res: Response, next: NextFunction) => {
   try {
     const reqAny = req as any;
     const { id } = reqAny.params;
 
     const fileRes = await query("SELECT * FROM files WHERE id = $1 AND status != 'deleted'", [id]);
-    
+
     if (fileRes.rows.length === 0) {
       return next(new AppError('File not found', 404));
     }
 
     const f = fileRes.rows[0];
 
-    // Get chunks metadata
     const chunksRes = await query(
       'SELECT idx, size, checksum FROM chunks WHERE file_id = $1 ORDER BY idx ASC',
       [id]
@@ -107,37 +124,34 @@ router.get('/:id', (async (req: Request, res: Response, next: NextFunction) => {
   }
 }) as any);
 
-// POST /:id/delete - Delete File (Soft Delete + Async cleanup)
-router.post('/:id/delete', (async (req: Request, res: Response, next: NextFunction) => {
+// POST /:id/delete - Delete File
+router.post('/:id/delete', deleteParam, (async (req: Request, res: Response, next: NextFunction) => {
   try {
     const reqAny = req as any;
     const { id } = reqAny.params;
-    
+    const requestId = reqAny.id || 'unknown';
+
     let discordMessageIds: string[] = [];
 
-    // Transaction: Verify file exists and Mark as deleted
     await tx(async (client) => {
-       const fileRes = await client.query("SELECT id FROM files WHERE id = $1 AND status != 'deleted' FOR UPDATE", [id]);
-       if (fileRes.rows.length === 0) {
-           throw new AppError('File not found', 404);
-       }
+      const fileRes = await client.query("SELECT id FROM files WHERE id = $1 AND status != 'deleted' FOR UPDATE", [id]);
+      if (fileRes.rows.length === 0) {
+        throw new AppError('File not found', 404);
+      }
 
-       // Fetch chunks
-       const chunksRes = await client.query('SELECT discord_message_id FROM chunks WHERE file_id = $1', [id]);
-       discordMessageIds = chunksRes.rows.map(r => r.discord_message_id);
+      const chunksRes = await client.query('SELECT discord_message_id FROM chunks WHERE file_id = $1', [id]);
+      discordMessageIds = chunksRes.rows.map(r => r.discord_message_id);
 
-       // Mark as deleted
-       await client.query("UPDATE files SET status = 'deleted' WHERE id = $1", [id]);
+      await client.query("UPDATE files SET status = 'deleted' WHERE id = $1", [id]);
     });
 
-    // Async delete from Discord (Best effort)
     if (discordStorage.isReady() && discordMessageIds.length > 0) {
       Promise.allSettled(discordMessageIds.map(msgId => discordStorage.deleteChunk(msgId)))
         .then(results => {
-           const failed = results.filter(r => r.status === 'rejected');
-           if (failed.length > 0) {
-              console.warn(`Failed to delete ${failed.length} chunks for file ${id} from Discord.`);
-           }
+          const failed = results.filter(r => r.status === 'rejected');
+          if (failed.length > 0) {
+            console.warn(`[Files:${requestId}] Failed to delete ${failed.length} chunks`);
+          }
         });
     }
 
@@ -148,31 +162,21 @@ router.post('/:id/delete', (async (req: Request, res: Response, next: NextFuncti
 }) as any);
 
 // POST /:id/share - Create Share Link
-router.post('/:id/share', (async (req: Request, res: Response, next: NextFunction) => {
+router.post('/:id/share', shareParam, shareBody, (async (req: Request, res: Response, next: NextFunction) => {
   try {
     const reqAny = req as any;
     const { id } = reqAny.params;
-    
-    // Validate Body
-    const schema = Joi.object({
-      expiresIn: Joi.number().integer().min(0).allow(null).default(7), // Days, 0 = no expiry
-      maxDownloads: Joi.number().integer().min(0).allow(null).default(0) // 0 = unlimited
-    });
-    
-    const { error, value } = schema.validate(reqAny.body);
-    if (error) return next(new AppError(error.details[0].message, 400));
-    
-    const { expiresIn, maxDownloads } = value;
-    
-    // Check if file exists
+    const requestId = reqAny.id || 'unknown';
+    const { expiresIn, maxDownloads } = reqAny.body || {};
+
     const fileRes = await query("SELECT id FROM files WHERE id = $1 AND status != 'deleted'", [id]);
     if (fileRes.rows.length === 0) return next(new AppError('File not found', 404));
 
-    // Generate secure token (32 chars)
+    const crypto = await import('crypto');
     const token = crypto.randomBytes(16).toString('hex');
-    
+
     let expiresAt = null;
-    if (expiresIn > 0) {
+    if (expiresIn && expiresIn > 0) {
       const date = new Date();
       date.setDate(date.getDate() + expiresIn);
       expiresAt = date.toISOString();
@@ -180,16 +184,18 @@ router.post('/:id/share', (async (req: Request, res: Response, next: NextFunctio
 
     await query(
       'INSERT INTO shares (token, file_id, expires_at, max_downloads) VALUES ($1, $2, $3, $4)',
-      [token, id, expiresAt, maxDownloads]
+      [token, id, expiresAt, maxDownloads || 0]
     );
 
     const link = `${config.frontendUrl}/#/share/${token}`;
 
-    (res as any).json({ 
-      success: true, 
-      token, 
-      link, 
-      expiresAt 
+    console.log(`[Files:${requestId}] Share link created for ${id}`);
+
+    (res as any).json({
+      success: true,
+      token,
+      link,
+      expiresAt
     });
   } catch (err) {
     next(err);

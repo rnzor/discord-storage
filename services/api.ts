@@ -11,17 +11,38 @@ export const api = axios.create({
   },
 });
 
+// Add request interceptor for logging
+api.interceptors.request.use(
+  (config) => {
+    console.log(`[API] ${config.method?.toUpperCase()} ${config.url}`);
+    return config;
+  },
+  (error) => {
+    console.error('[API] Request error:', error);
+    return Promise.reject(error);
+  }
+);
+
 // Response interceptor to normalize errors and unwrap data
 api.interceptors.response.use(
   (response) => {
+    console.log(`[API] ${response.status} ${response.config.url}`);
     return response;
   },
   (error) => {
+    // Log detailed error information
+    if (error.response) {
+      console.error(`[API] Error ${error.response.status} ${error.config?.url}:`, error.response.data);
+    } else if (error.request) {
+      console.error('[API] Network error - no response received:', error.message);
+    } else {
+      console.error('[API] Request setup error:', error.message);
+    }
+    
     let errorMessage = 'An unexpected error occurred';
 
     if (error.response) {
       // The request was made and the server responded with a status code
-      // that falls out of the range of 2xx
       errorMessage = error.response.data?.message || error.response.statusText;
     } else if (error.request) {
       // The request was made but no response was received

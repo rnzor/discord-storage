@@ -202,6 +202,21 @@ export class DiscordStorageService {
       console.warn(`Failed to delete chunk message ${messageId}:`, error.message);
     }
   }
+
+  public async destroy(): Promise<void> {
+    console.log('[DiscordStorage] Destroying Discord client...');
+    this._isReady = false;
+    this.storageChannel = null;
+    
+    if (this.client) {
+      try {
+        await this.client.destroy();
+        console.log('[DiscordStorage] Discord client destroyed');
+      } catch (err) {
+        console.error('[DiscordStorage] Error destroying Discord client:', err);
+      }
+    }
+  }
 }
 
 export const discordStorage = new DiscordStorageService();

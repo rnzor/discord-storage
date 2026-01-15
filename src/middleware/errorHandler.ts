@@ -6,8 +6,11 @@ export const errorHandler = (
   err: Error | AppError,
   req: Request,
   res: Response,
-  next: NextFunction
+  _next: NextFunction
 ) => {
+  const reqAny = req as any;
+  const requestId = reqAny.id || 'unknown';
+
   let statusCode = 500;
   let errorCode = 'INTERNAL_SERVER_ERROR';
   let message = 'An unexpected error occurred';
@@ -18,7 +21,6 @@ export const errorHandler = (
     message = err.message;
     errorCode = err.code || 'APP_ERROR';
   } else if ((err as any).type === 'entity.parse.failed') {
-    // Body-parser error
     statusCode = 400;
     message = 'Invalid JSON payload';
     errorCode = 'INVALID_JSON';
@@ -30,21 +32,25 @@ export const errorHandler = (
     statusCode = 400;
     message = 'Unexpected file field';
     errorCode = 'INVALID_FILE_FIELD';
+  } else if (err.message === 'Not allowed by CORS') {
+    statusCode = 403;
+    errorCode = 'CORS_NOT_ALLOWED';
+    message = 'Origin not allowed by CORS policy';
   }
 
   if (config.env === 'development' && !(err instanceof AppError)) {
     details = err.stack;
   }
 
-  console.error(`[Error] ${errorCode}: ${message}`, err);
+  console.error(`[Error:${requestId}] ${errorCode}: ${message}`);
 
-  // Fix: Cast res to any to access status and json methods
   (res as any).status(statusCode).json({
     success: false,
     error: {
       code: errorCode,
       message,
       details,
+      requestId
     },
   });
 };

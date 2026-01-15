@@ -31,7 +31,7 @@ const storage = multer.diskStorage({
 
 const upload = multer({
   storage,
-  limits: { fileSize: 500 * 1024 * 1024 },
+  limits: { fileSize: config.maxUploadSizeBytes },
   fileFilter: (_req, file, cb) => {
     if (!file || file.size === 0) {
       cb(new Error('No file uploaded or file is empty'));
@@ -40,6 +40,37 @@ const upload = multer({
     }
   },
 });
+
+// Multer error handler for file size limits
+function handleMulterError(err: any, req: Request, res: Response, next: NextFunction) {
+  const reqAny = req as any;
+  const requestId = reqAny.id || 'unknown';
+
+  if (err instanceof multer.MulterError) {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      console.warn(`[Upload:${requestId}] Multer file size limit exceeded`);
+      return (res as any).status(413).json({
+        success: false,
+        error: {
+          code: 'FILE_TOO_LARGE',
+          message: `File size exceeds maximum allowed size of ${config.maxUploadSizeBytes} bytes`,
+          requestId,
+        },
+      });
+    }
+    if (err.code === 'LIMIT_UNEXPECTED_FILE') {
+      return (res as any).status(400).json({
+        success: false,
+        error: {
+          code: 'INVALID_FILE_FIELD',
+          message: 'Unexpected file field in upload',
+          requestId,
+        },
+      });
+    }
+  }
+  next(err);
+}
 
 async function checkDatabaseHealth(): Promise<boolean> {
   try {
@@ -63,19 +94,29 @@ async function cleanupTempFile(filePath: string, delayMs: number = 0): Promise<v
   }
 }
 
-router.post('/', upload.single('file') as any, (async (req: Request, res: Response, next: NextFunction) => {
+router.post('/', upload.single('file') as any, handleMulterError, (async (req: Request, res: Response, next: NextFunction) => {
   const reqAny = req as any;
   const file = reqAny.file;
+  const requestId = reqAny.id || 'unknown';
 
   if (!file) {
-    return next(new AppError('No file uploaded', 400));
+    return next(new AppError('No file uploaded', 400, 'NO_FILE'));
   }
 
   const tempFilePath = file.path;
   const originalName = file.originalname;
   const totalSize = file.size;
 
-  console.log(`[Upload] Starting upload: ${originalName} (${totalSize} bytes) - temp: ${path.basename(tempFilePath)}`);
+  if (totalSize > config.maxUploadSizeBytes) {
+    console.warn(`[Upload:${requestId}] File too large: ${totalSize} bytes (max: ${config.maxUploadSizeBytes})`);
+    return next(new AppError(
+      `File size ${totalSize} bytes exceeds maximum allowed size of ${config.maxUploadSizeBytes} bytes`,
+      413,
+      'FILE_TOO_LARGE'
+    ));
+  }
+
+  console.log(`[Upload:${requestId}] Starting: ${originalName} (${totalSize} bytes)`);
 
   try {
     const dbHealthy = await checkDatabaseHealth();
@@ -84,14 +125,14 @@ router.post('/', upload.single('file') as any, (async (req: Request, res: Respon
     }
 
     const discordReady = discordStorage.isReady();
-    console.log(`[Upload] Discord ready: ${discordReady}`);
+    console.log(`[Upload:${requestId}] Discord ready: ${discordReady}`);
 
     if (!discordReady) {
       throw new AppError('Storage service unavailable. Discord bot not connected.', 503);
     }
 
     const signature = await computeFileSignature(tempFilePath, originalName, totalSize);
-    console.log(`[Upload] Signature: ${signature}`);
+    console.log(`[Upload:${requestId}] Signature: ${signature}`);
 
     const existingFileRes = await query(
       'SELECT id, status, last_chunk_idx FROM files WHERE signature = $1 LIMIT 1',
@@ -102,7 +143,7 @@ router.post('/', upload.single('file') as any, (async (req: Request, res: Respon
       const existingFile = existingFileRes.rows[0];
 
       if (existingFile.status === 'complete') {
-        console.log(`[Upload] File already uploaded (complete): ${originalName}`);
+        console.log(`[Upload:${requestId}] Already complete: ${originalName}`);
         await cleanupTempFile(tempFilePath, 5000);
         return (res as any).status(201).json({
           success: true,
@@ -114,15 +155,15 @@ router.post('/', upload.single('file') as any, (async (req: Request, res: Respon
         });
       }
 
-      console.log(`[Upload] Resuming upload: ${originalName} from chunk ${existingFile.last_chunk_idx + 1}`);
-      await resumeUpload(existingFile.id, existingFile.last_chunk_idx, tempFilePath, originalName, totalSize);
+      console.log(`[Upload:${requestId}] Resuming from chunk ${existingFile.last_chunk_idx + 1}`);
+      await resumeUpload(existingFile.id, existingFile.last_chunk_idx, tempFilePath, originalName, totalSize, requestId);
       return;
     }
 
-    await startNewUpload(tempFilePath, originalName, totalSize, file.mimetype, signature);
+    await startNewUpload(tempFilePath, originalName, totalSize, file.mimetype, signature, requestId);
 
   } catch (err: any) {
-    console.error('[Upload] Process failed:', err);
+    console.error(`[Upload:${requestId}] Failed:`, err.message);
 
     if (err instanceof AppError) {
       next(err);
@@ -131,10 +172,10 @@ router.post('/', upload.single('file') as any, (async (req: Request, res: Respon
     }
   } finally {
     await cleanupTempFile(tempFilePath, 5000);
-    console.log(`[Upload] Cleanup scheduled for temp file`);
+    console.log(`[Upload:${requestId}] Cleanup scheduled`);
   }
 
-  async function startNewUpload(tempPath: string, name: string, size: number, mimeType: string, sig: string): Promise<void> {
+  async function startNewUpload(tempPath: string, name: string, size: number, mimeType: string, sig: string, reqId: string): Promise<void> {
     const fileId = uuidv4();
 
     await query(
@@ -142,7 +183,6 @@ router.post('/', upload.single('file') as any, (async (req: Request, res: Respon
       [fileId, sig, name, size, mimeType, 'uploading', -1]
     );
 
-    let chunkIndex = 0;
     let chunksUploaded = 0;
 
     for await (const [idx, chunkBuf] of enumerateChunks(tempPath, CHUNK_SIZE)) {
@@ -158,12 +198,11 @@ router.post('/', upload.single('file') as any, (async (req: Request, res: Respon
       await query('UPDATE files SET last_chunk_idx = $1 WHERE id = $2', [idx, fileId]);
 
       chunksUploaded++;
-      chunkIndex++;
-      console.log(`[Upload] Chunk ${idx + 1} uploaded`);
+      console.log(`[Upload:${reqId}] Chunk ${idx + 1} uploaded`);
     }
 
     await query('UPDATE files SET status = $1 WHERE id = $2', ['complete', fileId]);
-    console.log(`[Upload] Complete: ${name} (${chunksUploaded} chunks)`);
+    console.log(`[Upload:${reqId}] Complete: ${name} (${chunksUploaded} chunks)`);
 
     (res as any).status(201).json({
       success: true,
@@ -176,10 +215,9 @@ router.post('/', upload.single('file') as any, (async (req: Request, res: Respon
     });
   }
 
-  async function resumeUpload(fileId: string, lastChunkIdx: number, tempPath: string, name: string, size: number): Promise<void> {
+  async function resumeUpload(fileId: string, lastChunkIdx: number, tempPath: string, name: string, size: number, reqId: string): Promise<void> {
     const startIndex = lastChunkIdx + 1;
     let chunksUploaded = 0;
-    let maxIdx = lastChunkIdx;
 
     for await (const [idx, chunkBuf] of enumerateChunks(tempPath, CHUNK_SIZE, startIndex)) {
       const chunkChecksum = sha256(chunkBuf);
@@ -193,12 +231,11 @@ router.post('/', upload.single('file') as any, (async (req: Request, res: Respon
         );
 
         await query('UPDATE files SET last_chunk_idx = $1 WHERE id = $2', [idx, fileId]);
-        maxIdx = idx;
         chunksUploaded++;
-        console.log(`[Upload] Chunk ${idx + 1} uploaded (resume)`);
+        console.log(`[Upload:${reqId}] Chunk ${idx + 1} uploaded (resume)`);
       } catch (err: any) {
         if (err.code === '23505') {
-          console.log(`[Upload] Chunk ${idx} already exists, skipping`);
+          console.log(`[Upload:${reqId}] Chunk ${idx} exists, skipping`);
           continue;
         }
         throw err;
@@ -206,7 +243,7 @@ router.post('/', upload.single('file') as any, (async (req: Request, res: Respon
     }
 
     await query('UPDATE files SET status = $1 WHERE id = $2', ['complete', fileId]);
-    console.log(`[Upload] Resume complete: ${name} (${chunksUploaded} new chunks)`);
+    console.log(`[Upload:${reqId}] Resume complete: ${name} (${chunksUploaded} new chunks)`);
 
     (res as any).status(201).json({
       success: true,
