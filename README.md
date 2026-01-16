@@ -2,6 +2,9 @@
 
 Store and share files using Discord as a backend storage system. Files are split into chunks and uploaded to Discord messages, then reconstructed on download.
 
+![WebDAV Support](webdav.png)
+![Discord Storage](ds.png)
+
 ## Features
 
 - **File Upload**: Split files into 5MB chunks and store them in Discord
